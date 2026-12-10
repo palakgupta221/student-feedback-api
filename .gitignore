@@ -1,0 +1,8 @@
+.aws-sam/
+__pycache__/
+*.pyc
+.venv/
+.env
+*.pem
+credentials
+.aws/
