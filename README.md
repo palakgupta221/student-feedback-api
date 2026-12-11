@@ -6,6 +6,9 @@ Course: IT317E DevOps Engineering | Use Case: UC06
 A student feedback API needs frequent updates with low risk. Every new version
 should first go to a small percentage of users, and roll back automatically if errors rise.
 
+## Architecture
+![Architecture diagram](architecture.png)
+
 ## Solution (planned)
 - REST API (create, read, update, delete feedback) using API Gateway + AWS Lambda + DynamoDB
 - Infrastructure as Code with AWS SAM / CloudFormation
