@@ -1,17 +1,19 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Description: >-
   UC06 - CI/CD pipeline for the Student Feedback API.
-  GitHub (main) -> CodeBuild (tests, Bandit, package) -> Manual approval -> CloudFormation deploy (canary via CodeDeploy)
+  GitHub Actions (tests, Bandit scan, package) uploads a release to S3 and starts this
+  CodePipeline: S3 source -> Manual approval -> CloudFormation deploy (canary via CodeDeploy).
+  GitHub signs in to AWS with OIDC, so no access keys exist anywhere.
 
 Parameters:
   GitHubRepo:
     Type: String
     Default: palakgupta221/student-feedback-api
-    Description: GitHub repository in owner/name form
-  Branch:
+    Description: GitHub repository (owner/name) allowed to release
+  ReleaseBranch:
     Type: String
     Default: main
-    Description: Branch whose commits trigger a release
+    Description: Only workflows running on this branch may release
   AppStackName:
     Type: String
     Default: uc06-feedback-api
@@ -26,14 +28,8 @@ Parameters:
     Description: Email for alarm notifications, passed to the application stack
 
 Resources:
-  # Link to GitHub. Starts as PENDING: approve it once in the console (Developer Tools > Settings > Connections).
-  GitHubConnection:
-    Type: AWS::CodeStarConnections::Connection
-    Properties:
-      ConnectionName: uc06-github
-      ProviderType: GitHub
-
-  # Stores pipeline artifacts and packaged Lambda code
+  # ---------- Buckets ----------
+  # Pipeline's own working files
   ArtifactBucket:
     Type: AWS::S3::Bucket
     Properties:
@@ -55,75 +51,73 @@ Resources:
         - Key: Project
           Value: uc06-feedback-api
 
-  ArtifactBucketPolicy:
-    Type: AWS::S3::BucketPolicy
+  # GitHub Actions uploads each tested release here (packaged template + Lambda code)
+  ReleaseBucket:
+    Type: AWS::S3::Bucket
     Properties:
-      Bucket: !Ref ArtifactBucket
-      PolicyDocument:
-        Statement:
-          - Sid: DenyInsecureTransport
-            Effect: Deny
-            Principal: '*'
-            Action: 's3:*'
-            Resource:
-              - !GetAtt ArtifactBucket.Arn
-              - !Sub '${ArtifactBucket.Arn}/*'
-            Condition:
-              Bool:
-                'aws:SecureTransport': 'false'
-
-  # ---------- CodeBuild ----------
-  BuildRole:
-    Type: AWS::IAM::Role
-    Properties:
-      AssumeRolePolicyDocument:
-        Statement:
-          - Effect: Allow
-            Principal: { Service: codebuild.amazonaws.com }
-            Action: sts:AssumeRole
-      Policies:
-        - PolicyName: build-least-privilege
-          PolicyDocument:
-            Statement:
-              - Effect: Allow
-                Action: [logs:CreateLogGroup, logs:CreateLogStream, logs:PutLogEvents]
-                Resource: !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/codebuild/uc06-feedback-api-build*'
-              - Effect: Allow
-                Action: [s3:GetObject, s3:GetObjectVersion, s3:PutObject]
-                Resource: !Sub '${ArtifactBucket.Arn}/*'
-              - Effect: Allow
-                Action: [s3:GetBucketLocation, s3:ListBucket]
-                Resource: !GetAtt ArtifactBucket.Arn
-              - Effect: Allow
-                Action:
-                  - codebuild:CreateReportGroup
-                  - codebuild:CreateReport
-                  - codebuild:UpdateReport
-                  - codebuild:BatchPutTestCases
-                Resource: !Sub 'arn:aws:codebuild:${AWS::Region}:${AWS::AccountId}:report-group/uc06-feedback-api-build-*'
+      BucketName: !Sub 'uc06-releases-${AWS::AccountId}'
+      VersioningConfiguration:
+        Status: Enabled
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireOldReleases
+            Status: Enabled
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 30
       Tags:
         - Key: Project
           Value: uc06-feedback-api
 
-  BuildProject:
-    Type: AWS::CodeBuild::Project
+  # ---------- GitHub Actions sign-in (OIDC, no access keys) ----------
+  GitHubOIDCProvider:
+    Type: AWS::IAM::OIDCProvider
     Properties:
-      Name: uc06-feedback-api-build
-      Description: Runs unit tests, Bandit scan and packages the SAM template
-      ServiceRole: !GetAtt BuildRole.Arn
-      Source:
-        Type: CODEPIPELINE
-        BuildSpec: buildspec.yml
-      Artifacts:
-        Type: CODEPIPELINE
-      Environment:
-        Type: LINUX_CONTAINER
-        ComputeType: BUILD_GENERAL1_SMALL
-        Image: aws/codebuild/amazonlinux-x86_64-standard:5.0
-        EnvironmentVariables:
-          - Name: ARTIFACT_BUCKET
-            Value: !Ref ArtifactBucket
-      TimeoutInMinutes: 15
+      Url: https://token.actions.githubusercontent.com
+      ClientIdList:
+        - sts.amazonaws.com
+      ThumbprintList:
+        - 6938fd4d98bab03faadb97b34396831e3780aea1
+        - 1c58a3a8518e8759bf075b76b750d4f2df264fcd
+
+  # The only role GitHub can use: upload a release and start the pipeline. Nothing else.
+  GitHubActionsRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: uc06-github-actions-role
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !Ref GitHubOIDCProvider
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                'token.actions.githubusercontent.com:aud': sts.amazonaws.com
+              StringLike:
+                'token.actions.githubusercontent.com:sub': !Sub 'repo:${GitHubRepo}:ref:refs/heads/${ReleaseBranch}'
+      Policies:
+        - PolicyName: release-only
+          PolicyDocument:
+            Statement:
+              - Effect: Allow
+                Action: [s3:PutObject, s3:GetObject]
+                Resource: !Sub '${ReleaseBucket.Arn}/*'
+              - Effect: Allow
+                Action: s3:ListBucket
+                Resource: !GetAtt ReleaseBucket.Arn
+              - Effect: Allow
+                Action: codepipeline:StartPipelineExecution
+                Resource: !Sub 'arn:aws:codepipeline:${AWS::Region}:${AWS::AccountId}:uc06-feedback-api-pipeline'
       Tags:
         - Key: Project
           Value: uc06-feedback-api
@@ -174,7 +168,9 @@ Resources:
               - Sid: ReadPackagedCode
                 Effect: Allow
                 Action: [s3:GetObject, s3:GetObjectVersion]
-                Resource: !Sub '${ArtifactBucket.Arn}/*'
+                Resource:
+                  - !Sub '${ArtifactBucket.Arn}/*'
+                  - !Sub '${ReleaseBucket.Arn}/*'
       Tags:
         - Key: Project
           Value: uc06-feedback-api
@@ -193,16 +189,12 @@ Resources:
           PolicyDocument:
             Statement:
               - Effect: Allow
-                Action: [s3:GetObject, s3:GetObjectVersion, s3:PutObject, s3:GetBucketVersioning]
+                Action: [s3:GetObject, s3:GetObjectVersion, s3:PutObject, s3:GetBucketVersioning, s3:ListBucket]
                 Resource:
                   - !GetAtt ArtifactBucket.Arn
                   - !Sub '${ArtifactBucket.Arn}/*'
-              - Effect: Allow
-                Action: [codestar-connections:UseConnection, codeconnections:UseConnection]
-                Resource: !Ref GitHubConnection
-              - Effect: Allow
-                Action: [codebuild:StartBuild, codebuild:BatchGetBuilds]
-                Resource: !GetAtt BuildProject.Arn
+                  - !GetAtt ReleaseBucket.Arn
+                  - !Sub '${ReleaseBucket.Arn}/*'
               - Effect: Allow
                 Action:
                   - cloudformation:DescribeStacks
@@ -233,34 +225,18 @@ Resources:
       Stages:
         - Name: Source
           Actions:
-            - Name: GitHub
+            - Name: TestedRelease
               ActionTypeId:
                 Category: Source
                 Owner: AWS
-                Provider: CodeStarSourceConnection
+                Provider: S3
                 Version: '1'
               Configuration:
-                ConnectionArn: !Ref GitHubConnection
-                FullRepositoryId: !Ref GitHubRepo
-                BranchName: !Ref Branch
-                DetectChanges: true
-                OutputArtifactFormat: CODE_ZIP
+                S3Bucket: !Ref ReleaseBucket
+                S3ObjectKey: source/release.zip
+                PollForSourceChanges: false
               OutputArtifacts:
-                - Name: SourceOutput
-        - Name: Build-Test-Scan
-          Actions:
-            - Name: CodeBuild
-              ActionTypeId:
-                Category: Build
-                Owner: AWS
-                Provider: CodeBuild
-                Version: '1'
-              Configuration:
-                ProjectName: !Ref BuildProject
-              InputArtifacts:
-                - Name: SourceOutput
-              OutputArtifacts:
-                - Name: BuildOutput
+                - Name: ReleaseOutput
         - Name: Approval
           Actions:
             - Name: ApproveRelease
@@ -270,7 +246,7 @@ Resources:
                 Provider: Manual
                 Version: '1'
               Configuration:
-                CustomData: Tests and security scan passed. Approve to release with a canary deployment (10% for 5 minutes).
+                CustomData: Tests and Bandit scan passed in GitHub Actions. Approve to release with a canary deployment (10% for 5 minutes).
         - Name: Deploy
           Actions:
             - Name: CanaryDeploy
@@ -282,20 +258,23 @@ Resources:
               Configuration:
                 ActionMode: CREATE_UPDATE
                 StackName: !Ref AppStackName
-                TemplatePath: BuildOutput::packaged.yaml
+                TemplatePath: ReleaseOutput::packaged.yaml
                 Capabilities: CAPABILITY_IAM,CAPABILITY_AUTO_EXPAND
                 RoleArn: !GetAtt DeployRole.Arn
                 ParameterOverrides: !Sub '{"Environment": "${AppEnvironment}", "AlertEmail": "${AlertEmail}"}'
               InputArtifacts:
-                - Name: BuildOutput
+                - Name: ReleaseOutput
       Tags:
         - Key: Project
           Value: uc06-feedback-api
 
 Outputs:
-  ConnectionArn:
-    Description: Approve this connection once in the console
-    Value: !Ref GitHubConnection
+  GitHubActionsRoleArn:
+    Description: Role that GitHub Actions assumes through OIDC
+    Value: !GetAtt GitHubActionsRole.Arn
+  ReleaseBucketName:
+    Description: Bucket that receives tested releases from GitHub Actions
+    Value: !Ref ReleaseBucket
   PipelineUrl:
     Description: Open the pipeline in the console
     Value: !Sub 'https://${AWS::Region}.console.aws.amazon.com/codesuite/codepipeline/pipelines/uc06-feedback-api-pipeline/view?region=${AWS::Region}'
