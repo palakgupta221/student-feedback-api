@@ -1,0 +1,73 @@
+name: CI - test, scan and release
+
+# Every push and pull request: run unit tests and the Bandit security scan.
+# Push to main (after a PR merge): also package the app and start the AWS CodePipeline.
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  AWS_REGION: ap-southeast-2
+  RELEASE_ROLE_ARN: arn:aws:iam::806009658959:role/uc06-github-actions-role
+  RELEASE_BUCKET: uc06-releases-806009658959
+  PIPELINE_NAME: uc06-feedback-api-pipeline
+
+jobs:
+  test-and-scan:
+    name: Unit tests + Bandit scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+
+      - name: Install test tools
+        run: python -m pip install -r requirements-dev.txt
+
+      - name: Unit tests
+        run: python -m pytest -v
+
+      - name: Bandit security scan (fails on HIGH severity)
+        run: python -m bandit -r src --severity-level high
+
+  release:
+    name: Package and start AWS pipeline
+    needs: test-and-scan
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      id-token: write   # lets GitHub get a short-lived OIDC token; no AWS keys are stored
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Sign in to AWS with OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.RELEASE_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Package Lambda code and template
+        run: >-
+          aws cloudformation package
+          --template-file template.yaml
+          --s3-bucket "$RELEASE_BUCKET"
+          --s3-prefix lambda-code
+          --output-template-file packaged.yaml
+
+      - name: Upload release bundle to S3
+        run: |
+          zip release.zip packaged.yaml
+          aws s3 cp release.zip "s3://$RELEASE_BUCKET/source/release.zip"
+
+      - name: Start the AWS CodePipeline
+        run: aws codepipeline start-pipeline-execution --name "$PIPELINE_NAME"
