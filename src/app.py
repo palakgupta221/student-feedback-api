@@ -123,7 +123,11 @@ def create_feedback(event):
 def list_feedback(_event):
     # Scan is fine for a small class project; a large table would need pagination.
     result = get_table().scan(Limit=100)
-    return response(200, {"items": result.get("Items", []), "count": result.get("Count", 0)})
+    return response(200, {
+        "version": APP_VERSION,
+        "items": result.get("Items", []),
+        "count": result.get("Count", 0),
+    })
 
 
 def get_feedback(feedback_id):

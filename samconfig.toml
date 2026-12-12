@@ -4,10 +4,9 @@ version = 0.1
 stack_name = "uc06-feedback-api"
 resolve_s3 = true
 s3_prefix = "uc06-feedback-api"
-region = "ap-southeast-2"
 confirm_changeset = true
 capabilities = "CAPABILITY_IAM"
-parameter_overrides = "Environment=\"dev\""
+parameter_overrides = "Environment=\"dev\" AlertEmail=\"palak.gupta22125@gmail.com\""
 image_repositories = []
 
 [default.global.parameters]

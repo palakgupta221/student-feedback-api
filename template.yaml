@@ -8,6 +8,13 @@ Parameters:
     Default: dev
     AllowedValues: [dev, prod]
     Description: Which environment this stack is for
+  AlertEmail:
+    Type: String
+    Default: ''
+    Description: Email address that receives alarm notifications (leave empty for none)
+
+Conditions:
+  HasAlertEmail: !Not [!Equals [!Ref AlertEmail, '']]
 
 Globals:
   Function:
@@ -58,6 +65,15 @@ Resources:
         # Least privilege: read/write only this one table, nothing else
         - DynamoDBCrudPolicy:
             TableName: !Ref FeedbackTable
+      # Every deploy publishes a new numbered version and points the "live" alias at it
+      AutoPublishAlias: live
+      # CodeDeploy canary: 10% of traffic to the new version for 5 minutes, then 100%.
+      # If any alarm below fires during those 5 minutes, CodeDeploy rolls back.
+      DeploymentPreference:
+        Type: Canary10Percent5Minutes
+        Alarms:
+          - !Ref ApiServerErrorAlarm
+          - !Ref FunctionErrorAlarm
       Events:
         CreateFeedback:
           Type: Api
@@ -85,6 +101,65 @@ Resources:
             Path: /feedback/{id}
             Method: delete
 
+  # Notifications: alarms send an email through this topic
+  AlertTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      DisplayName: UC06 Feedback API alerts
+      Tags:
+        - Key: Project
+          Value: uc06-feedback-api
+
+  AlertEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasAlertEmail
+    Properties:
+      TopicArn: !Ref AlertTopic
+      Protocol: email
+      Endpoint: !Ref AlertEmail
+
+  # Alarm 1: users are getting server errors (HTTP 5xx) from the API
+  ApiServerErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Feedback API is returning HTTP 5xx errors
+      Namespace: AWS/ApiGateway
+      MetricName: 5XXError
+      Dimensions:
+        - Name: ApiName
+          Value: !Ref AWS::StackName
+        - Name: Stage
+          Value: Prod
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref AlertTopic
+      OKActions:
+        - !Ref AlertTopic
+
+  # Alarm 2: the Lambda function itself crashed or timed out
+  FunctionErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Feedback Lambda function is failing
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref FeedbackFunction
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref AlertTopic
+
 Outputs:
   ApiUrl:
     Description: Base URL of the feedback API
@@ -95,3 +170,6 @@ Outputs:
   TableName:
     Description: Name of the DynamoDB table
     Value: !Ref FeedbackTable
+  AlertTopicArn:
+    Description: SNS topic that receives alarm notifications
+    Value: !Ref AlertTopic
