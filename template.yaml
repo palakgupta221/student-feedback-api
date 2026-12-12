@@ -60,7 +60,7 @@ Resources:
       Description: CRUD API for student feedback
       Environment:
         Variables:
-          TABLE_NAME: !Ref FeedbackTable
+          TABLE: !Ref FeedbackTable
           ADMIN_SECRET_ARN: !Ref AdminTokenSecret
       Policies:
         # Least privilege: read/write only this one table, and read only this one secret

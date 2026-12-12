@@ -23,7 +23,7 @@ from botocore.exceptions import ClientError
 logger = logging.getLogger()
 logger.setLevel(logging.INFO)
 
-APP_VERSION = "v4"
+APP_VERSION = "v5"
 MIN_RATING = 1
 MAX_RATING = 5
 MAX_COMMENT_LENGTH = 500
