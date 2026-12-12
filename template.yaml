@@ -1,0 +1,97 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: UC06 - Student Feedback API (Serverless REST API with Canary Releases)
+
+Parameters:
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, prod]
+    Description: Which environment this stack is for
+
+Globals:
+  Function:
+    Runtime: python3.14
+    Timeout: 10
+    MemorySize: 128
+    Tracing: Active
+    Tags:
+      Project: uc06-feedback-api
+      Owner: palak-gupta
+      Environment: !Ref Environment
+
+Resources:
+  # Database: stores every feedback item, keyed by id
+  FeedbackTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: id
+          KeyType: HASH
+      SSESpecification:
+        SSEEnabled: true
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      Tags:
+        - Key: Project
+          Value: uc06-feedback-api
+        - Key: Owner
+          Value: palak-gupta
+        - Key: Environment
+          Value: !Ref Environment
+
+  # Lambda: the code in src/app.py, called by API Gateway
+  FeedbackFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/
+      Handler: app.lambda_handler
+      Description: CRUD API for student feedback
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref FeedbackTable
+      Policies:
+        # Least privilege: read/write only this one table, nothing else
+        - DynamoDBCrudPolicy:
+            TableName: !Ref FeedbackTable
+      Events:
+        CreateFeedback:
+          Type: Api
+          Properties:
+            Path: /feedback
+            Method: post
+        ListFeedback:
+          Type: Api
+          Properties:
+            Path: /feedback
+            Method: get
+        GetFeedback:
+          Type: Api
+          Properties:
+            Path: /feedback/{id}
+            Method: get
+        UpdateFeedback:
+          Type: Api
+          Properties:
+            Path: /feedback/{id}
+            Method: put
+        DeleteFeedback:
+          Type: Api
+          Properties:
+            Path: /feedback/{id}
+            Method: delete
+
+Outputs:
+  ApiUrl:
+    Description: Base URL of the feedback API
+    Value: !Sub "https://${ServerlessRestApi}.execute-api.${AWS::Region}.amazonaws.com/Prod/feedback"
+  FunctionName:
+    Description: Name of the Lambda function
+    Value: !Ref FeedbackFunction
+  TableName:
+    Description: Name of the DynamoDB table
+    Value: !Ref FeedbackTable
