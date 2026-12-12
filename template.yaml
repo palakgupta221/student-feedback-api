@@ -61,10 +61,13 @@ Resources:
       Environment:
         Variables:
           TABLE_NAME: !Ref FeedbackTable
+          ADMIN_SECRET_ARN: !Ref AdminTokenSecret
       Policies:
-        # Least privilege: read/write only this one table, nothing else
+        # Least privilege: read/write only this one table, and read only this one secret
         - DynamoDBCrudPolicy:
             TableName: !Ref FeedbackTable
+        - AWSSecretsManagerGetSecretValuePolicy:
+            SecretArn: !Ref AdminTokenSecret
       # Every deploy publishes a new numbered version and points the "live" alias at it
       AutoPublishAlias: live
       # CodeDeploy canary: 10% of traffic to the new version for 5 minutes, then 100%.
@@ -100,6 +103,20 @@ Resources:
           Properties:
             Path: /feedback/{id}
             Method: delete
+
+  # Secret: admin token needed for DELETE. AWS generates it; it never appears in code or Git.
+  AdminTokenSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Description: Admin token required to delete feedback (UC06)
+      GenerateSecretString:
+        PasswordLength: 32
+        ExcludePunctuation: true
+      Tags:
+        - Key: Project
+          Value: uc06-feedback-api
+        - Key: Environment
+          Value: !Ref Environment
 
   # Notifications: alarms send an email through this topic
   AlertTopic:
@@ -160,6 +177,59 @@ Resources:
       AlarmActions:
         - !Ref AlertTopic
 
+  # Dashboard: one page with traffic, errors, latency and alarm status
+  OpsDashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub "${AWS::StackName}-dashboard"
+      DashboardBody: !Sub |
+        {
+          "widgets": [
+            {
+              "type": "metric", "x": 0, "y": 0, "width": 12, "height": 6,
+              "properties": {
+                "title": "API requests and errors",
+                "region": "${AWS::Region}", "stat": "Sum", "period": 60, "view": "timeSeries",
+                "metrics": [
+                  ["AWS/ApiGateway", "Count", "ApiName", "${AWS::StackName}", "Stage", "Prod"],
+                  ["AWS/ApiGateway", "4XXError", "ApiName", "${AWS::StackName}", "Stage", "Prod"],
+                  ["AWS/ApiGateway", "5XXError", "ApiName", "${AWS::StackName}", "Stage", "Prod"]
+                ]
+              }
+            },
+            {
+              "type": "metric", "x": 12, "y": 0, "width": 12, "height": 6,
+              "properties": {
+                "title": "API latency (ms)",
+                "region": "${AWS::Region}", "period": 60, "view": "timeSeries",
+                "metrics": [
+                  ["AWS/ApiGateway", "Latency", "ApiName", "${AWS::StackName}", "Stage", "Prod", {"stat": "Average"}],
+                  ["AWS/ApiGateway", "Latency", "ApiName", "${AWS::StackName}", "Stage", "Prod", {"stat": "p99"}]
+                ]
+              }
+            },
+            {
+              "type": "metric", "x": 0, "y": 6, "width": 12, "height": 6,
+              "properties": {
+                "title": "Lambda invocations, errors, throttles",
+                "region": "${AWS::Region}", "stat": "Sum", "period": 60, "view": "timeSeries",
+                "metrics": [
+                  ["AWS/Lambda", "Invocations", "FunctionName", "${FeedbackFunction}"],
+                  ["AWS/Lambda", "Errors", "FunctionName", "${FeedbackFunction}"],
+                  ["AWS/Lambda", "Throttles", "FunctionName", "${FeedbackFunction}"]
+                ]
+              }
+            },
+            {
+              "type": "alarm", "x": 12, "y": 6, "width": 12, "height": 6,
+              "properties": {
+                "title": "Alarm status",
+                "alarms": ["${ApiServerErrorAlarm.Arn}", "${FunctionErrorAlarm.Arn}"]
+              }
+            }
+          ]
+        }
+
 Outputs:
   ApiUrl:
     Description: Base URL of the feedback API
@@ -173,3 +243,9 @@ Outputs:
   AlertTopicArn:
     Description: SNS topic that receives alarm notifications
     Value: !Ref AlertTopic
+  AdminTokenSecretArn:
+    Description: Secrets Manager secret holding the admin token for DELETE
+    Value: !Ref AdminTokenSecret
+  DashboardUrl:
+    Description: CloudWatch dashboard for this API
+    Value: !Sub "https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#dashboards:name=${AWS::StackName}-dashboard"

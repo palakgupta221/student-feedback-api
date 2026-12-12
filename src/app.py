@@ -5,9 +5,10 @@ Routes (via API Gateway):
     GET    /feedback        -> list all feedback
     GET    /feedback/{id}   -> get one feedback
     PUT    /feedback/{id}   -> update one feedback
-    DELETE /feedback/{id}   -> delete one feedback
+    DELETE /feedback/{id}   -> delete one feedback (needs the X-Admin-Token header)
 """
 
+import hmac
 import json
 import logging
 import os
@@ -22,7 +23,7 @@ from botocore.exceptions import ClientError
 logger = logging.getLogger()
 logger.setLevel(logging.INFO)
 
-APP_VERSION = "v2"
+APP_VERSION = "v4"
 MIN_RATING = 1
 MAX_RATING = 5
 MAX_COMMENT_LENGTH = 500
@@ -30,6 +31,8 @@ MAX_COMMENT_LENGTH = 500
 # Timeouts and retries so a slow DynamoDB call never hangs the function.
 _boto_config = Config(connect_timeout=2, read_timeout=5, retries={"max_attempts": 3})
 _table = None
+_secrets_client = None
+_admin_token = None
 
 
 def get_table():
@@ -39,6 +42,25 @@ def get_table():
         table_name = os.environ["TABLE_NAME"]
         _table = boto3.resource("dynamodb", config=_boto_config).Table(table_name)
     return _table
+
+
+def get_admin_token():
+    """Read the admin token from Secrets Manager once; it is never stored in code."""
+    global _secrets_client, _admin_token
+    if _admin_token is None:
+        if _secrets_client is None:
+            _secrets_client = boto3.client("secretsmanager", config=_boto_config)
+        secret = _secrets_client.get_secret_value(SecretId=os.environ["ADMIN_SECRET_ARN"])
+        _admin_token = secret["SecretString"]
+    return _admin_token
+
+
+def is_admin(event):
+    """True only if the request carries the correct X-Admin-Token header."""
+    headers = {key.lower(): value for key, value in (event.get("headers") or {}).items()}
+    supplied = headers.get("x-admin-token") or ""
+    # compare_digest takes the same time for any wrong token, so it cannot be guessed by timing
+    return bool(supplied) and hmac.compare_digest(supplied, get_admin_token())
 
 
 def to_json_value(value):
@@ -197,6 +219,8 @@ def route(event):
         if method == "PUT":
             return update_feedback(feedback_id, event)
         if method == "DELETE":
+            if not is_admin(event):
+                return response(403, {"error": "a valid X-Admin-Token header is required to delete"})
             return delete_feedback(feedback_id)
     return response(405, {"error": f"method {method} not allowed here"})
 
