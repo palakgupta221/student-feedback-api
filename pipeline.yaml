@@ -1,19 +1,18 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Description: >-
-  UC06 - CI/CD pipeline for the Student Feedback API.
-  GitHub Actions (tests, Bandit scan, package) uploads a release to S3 and starts this
-  CodePipeline: S3 source -> Manual approval -> CloudFormation deploy (canary via CodeDeploy).
-  GitHub signs in to AWS with OIDC, so no access keys exist anywhere.
+  UC06 - CD pipeline for the Student Feedback API.
+  GitHub (main) -> Package (Lambda) -> Manual approval -> CloudFormation deploy (canary via CodeDeploy).
+  Unit tests and the Bandit scan run in GitHub Actions on every pull request, before code can reach main.
 
 Parameters:
   GitHubRepo:
     Type: String
     Default: palakgupta221/student-feedback-api
-    Description: GitHub repository (owner/name) allowed to release
-  ReleaseBranch:
+    Description: GitHub repository in owner/name form
+  Branch:
     Type: String
     Default: main
-    Description: Only workflows running on this branch may release
+    Description: Branch whose commits trigger a release
   AppStackName:
     Type: String
     Default: uc06-feedback-api
@@ -28,8 +27,14 @@ Parameters:
     Description: Email for alarm notifications, passed to the application stack
 
 Resources:
+  # Link to GitHub. Starts as PENDING: approve it once in the console (CodePipeline > Settings > Connections).
+  GitHubConnection:
+    Type: AWS::CodeStarConnections::Connection
+    Properties:
+      ConnectionName: uc06-github-source
+      ProviderType: GitHub
+
   # ---------- Buckets ----------
-  # Pipeline's own working files
   ArtifactBucket:
     Type: AWS::S3::Bucket
     Properties:
@@ -51,7 +56,7 @@ Resources:
         - Key: Project
           Value: uc06-feedback-api
 
-  # GitHub Actions uploads each tested release here (packaged template + Lambda code)
+  # Holds the zipped Lambda code of every release
   ReleaseBucket:
     Type: AWS::S3::Bucket
     Properties:
@@ -77,47 +82,101 @@ Resources:
         - Key: Project
           Value: uc06-feedback-api
 
-  # ---------- GitHub Actions sign-in (OIDC, no access keys) ----------
-  GitHubOIDCProvider:
-    Type: AWS::IAM::OIDCProvider
-    Properties:
-      Url: https://token.actions.githubusercontent.com
-      ClientIdList:
-        - sts.amazonaws.com
-      ThumbprintList:
-        - 6938fd4d98bab03faadb97b34396831e3780aea1
-        - 1c58a3a8518e8759bf075b76b750d4f2df264fcd
-
-  # The only role GitHub can use: upload a release and start the pipeline. Nothing else.
-  GitHubActionsRole:
+  # ---------- Package step (replaces CodeBuild, which has a limit of 0 builds on this account) ----------
+  PackagerRole:
     Type: AWS::IAM::Role
     Properties:
-      RoleName: uc06-github-actions-role
-      MaxSessionDuration: 3600
       AssumeRolePolicyDocument:
         Statement:
           - Effect: Allow
-            Principal:
-              Federated: !Ref GitHubOIDCProvider
-            Action: sts:AssumeRoleWithWebIdentity
-            Condition:
-              StringEquals:
-                'token.actions.githubusercontent.com:aud': sts.amazonaws.com
-              StringLike:
-                'token.actions.githubusercontent.com:sub': !Sub 'repo:${GitHubRepo}:ref:refs/heads/${ReleaseBranch}'
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
       Policies:
-        - PolicyName: release-only
+        - PolicyName: package-only
           PolicyDocument:
             Statement:
               - Effect: Allow
-                Action: [s3:PutObject, s3:GetObject]
-                Resource: !Sub '${ReleaseBucket.Arn}/*'
+                Action: s3:PutObject
+                Resource: !Sub '${ReleaseBucket.Arn}/lambda-code/*'
               - Effect: Allow
-                Action: s3:ListBucket
-                Resource: !GetAtt ReleaseBucket.Arn
-              - Effect: Allow
-                Action: codepipeline:StartPipelineExecution
-                Resource: !Sub 'arn:aws:codepipeline:${AWS::Region}:${AWS::AccountId}:uc06-feedback-api-pipeline'
+                Action: [codepipeline:PutJobSuccessResult, codepipeline:PutJobFailureResult]
+                Resource: '*'
+      Tags:
+        - Key: Project
+          Value: uc06-feedback-api
+
+  # Zips src/, uploads it to the release bucket and writes packaged.yaml with the S3 location.
+  PackagerFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: uc06-pipeline-packager
+      Description: Packages the SAM template for the UC06 pipeline
+      Runtime: python3.14
+      Handler: index.handler
+      Timeout: 60
+      MemorySize: 256
+      Role: !GetAtt PackagerRole.Arn
+      Environment:
+        Variables:
+          RELEASE_BUCKET: !Ref ReleaseBucket
+      Code:
+        ZipFile: |
+          import hashlib, io, logging, os, zipfile
+          import boto3
+
+          log = logging.getLogger()
+          log.setLevel(logging.INFO)
+          pipeline = boto3.client("codepipeline")
+          release_s3 = boto3.client("s3")
+          FIXED_TIME = (1980, 1, 1, 0, 0, 0)
+
+
+          def code_zip(source):
+              # Same files in, same bytes out: unchanged code keeps the same S3 key.
+              buf = io.BytesIO()
+              with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as out:
+                  for name in sorted(source.namelist()):
+                      if not name.startswith("src/") or name.endswith("/") or "__pycache__" in name:
+                          continue
+                      info = zipfile.ZipInfo(name[len("src/"):], date_time=FIXED_TIME)
+                      info.external_attr = 0o644 << 16
+                      out.writestr(info, source.read(name))
+              return buf.getvalue()
+
+
+          def handler(event, _context):
+              job = event["CodePipeline.job"]
+              try:
+                  data = job["data"]
+                  c = data["artifactCredentials"]
+                  art_s3 = boto3.client("s3", aws_access_key_id=c["accessKeyId"],
+                                        aws_secret_access_key=c["secretAccessKey"],
+                                        aws_session_token=c["sessionToken"])
+                  src = data["inputArtifacts"][0]["location"]["s3Location"]
+                  raw = art_s3.get_object(Bucket=src["bucketName"], Key=src["objectKey"])["Body"].read()
+                  source = zipfile.ZipFile(io.BytesIO(raw))
+                  template = source.read("template.yaml").decode("utf-8")
+                  body = code_zip(source)
+                  bucket = os.environ["RELEASE_BUCKET"]
+                  key = "lambda-code/" + hashlib.sha256(body).hexdigest() + ".zip"
+                  release_s3.put_object(Bucket=bucket, Key=key, Body=body)
+                  packaged = template.replace("CodeUri: src/", "CodeUri: s3://" + bucket + "/" + key)
+                  if packaged == template:
+                      raise ValueError("'CodeUri: src/' not found in template.yaml")
+                  out = io.BytesIO()
+                  with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+                      z.writestr("packaged.yaml", packaged)
+                  dest = data["outputArtifacts"][0]["location"]["s3Location"]
+                  art_s3.put_object(Bucket=dest["bucketName"], Key=dest["objectKey"], Body=out.getvalue())
+                  log.info("Packaged code as s3://%s/%s", bucket, key)
+                  pipeline.put_job_success_result(jobId=job["id"])
+              except Exception as err:
+                  log.exception("Packaging failed")
+                  pipeline.put_job_failure_result(
+                      jobId=job["id"],
+                      failureDetails={"type": "JobFailed", "message": str(err)[:500]})
       Tags:
         - Key: Project
           Value: uc06-feedback-api
@@ -189,12 +248,16 @@ Resources:
           PolicyDocument:
             Statement:
               - Effect: Allow
-                Action: [s3:GetObject, s3:GetObjectVersion, s3:PutObject, s3:GetBucketVersioning, s3:ListBucket]
+                Action: [s3:GetObject, s3:GetObjectVersion, s3:PutObject, s3:GetBucketVersioning]
                 Resource:
                   - !GetAtt ArtifactBucket.Arn
                   - !Sub '${ArtifactBucket.Arn}/*'
-                  - !GetAtt ReleaseBucket.Arn
-                  - !Sub '${ReleaseBucket.Arn}/*'
+              - Effect: Allow
+                Action: [codestar-connections:UseConnection, codeconnections:UseConnection]
+                Resource: !Ref GitHubConnection
+              - Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource: !GetAtt PackagerFunction.Arn
               - Effect: Allow
                 Action:
                   - cloudformation:DescribeStacks
@@ -225,18 +288,34 @@ Resources:
       Stages:
         - Name: Source
           Actions:
-            - Name: TestedRelease
+            - Name: GitHub
               ActionTypeId:
                 Category: Source
                 Owner: AWS
-                Provider: S3
+                Provider: CodeStarSourceConnection
                 Version: '1'
               Configuration:
-                S3Bucket: !Ref ReleaseBucket
-                S3ObjectKey: source/release.zip
-                PollForSourceChanges: false
+                ConnectionArn: !Ref GitHubConnection
+                FullRepositoryId: !Ref GitHubRepo
+                BranchName: !Ref Branch
+                DetectChanges: true
+                OutputArtifactFormat: CODE_ZIP
               OutputArtifacts:
-                - Name: ReleaseOutput
+                - Name: SourceOutput
+        - Name: Package
+          Actions:
+            - Name: PackageTemplate
+              ActionTypeId:
+                Category: Invoke
+                Owner: AWS
+                Provider: Lambda
+                Version: '1'
+              Configuration:
+                FunctionName: !Ref PackagerFunction
+              InputArtifacts:
+                - Name: SourceOutput
+              OutputArtifacts:
+                - Name: PackageOutput
         - Name: Approval
           Actions:
             - Name: ApproveRelease
@@ -246,7 +325,7 @@ Resources:
                 Provider: Manual
                 Version: '1'
               Configuration:
-                CustomData: Tests and Bandit scan passed in GitHub Actions. Approve to release with a canary deployment (10% for 5 minutes).
+                CustomData: Tests and Bandit scan passed in GitHub Actions before merge. Approve to release with a canary deployment (10% for 5 minutes).
         - Name: Deploy
           Actions:
             - Name: CanaryDeploy
@@ -258,23 +337,20 @@ Resources:
               Configuration:
                 ActionMode: CREATE_UPDATE
                 StackName: !Ref AppStackName
-                TemplatePath: ReleaseOutput::packaged.yaml
+                TemplatePath: PackageOutput::packaged.yaml
                 Capabilities: CAPABILITY_IAM,CAPABILITY_AUTO_EXPAND
                 RoleArn: !GetAtt DeployRole.Arn
                 ParameterOverrides: !Sub '{"Environment": "${AppEnvironment}", "AlertEmail": "${AlertEmail}"}'
               InputArtifacts:
-                - Name: ReleaseOutput
+                - Name: PackageOutput
       Tags:
         - Key: Project
           Value: uc06-feedback-api
 
 Outputs:
-  GitHubActionsRoleArn:
-    Description: Role that GitHub Actions assumes through OIDC
-    Value: !GetAtt GitHubActionsRole.Arn
-  ReleaseBucketName:
-    Description: Bucket that receives tested releases from GitHub Actions
-    Value: !Ref ReleaseBucket
+  ConnectionArn:
+    Description: Approve this connection once in the console
+    Value: !Ref GitHubConnection
   PipelineUrl:
     Description: Open the pipeline in the console
     Value: !Sub 'https://${AWS::Region}.console.aws.amazon.com/codesuite/codepipeline/pipelines/uc06-feedback-api-pipeline/view?region=${AWS::Region}'
